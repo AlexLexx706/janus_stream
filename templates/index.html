@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Janus Camera Viewer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 24px;
+      background: #111;
+      color: #eee;
+    }
+
+    h1 {
+      margin-top: 0;
+    }
+
+    .row {
+      display: flex;
+      gap: 24px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+    }
+
+    .panel {
+      background: #1b1b1b;
+      border: 1px solid #333;
+      border-radius: 8px;
+      padding: 16px;
+    }
+
+    video {
+      width: 960px;
+      max-width: 100%;
+      background: black;
+      border-radius: 8px;
+    }
+
+    button {
+      padding: 10px 14px;
+      font-size: 16px;
+      cursor: pointer;
+      margin-right: 10px;
+    }
+
+    #status {
+      white-space: pre-wrap;
+      font-family: monospace;
+      color: #9fd3ff;
+      margin-top: 12px;
+    }
+
+    .small {
+      color: #bbb;
+      font-size: 14px;
+    }
+  </style>
+
+  <script src="{{ url_for('static', filename='adapter.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='janus.js') }}"></script>
+</head>
+<body>
+  <h1>Janus Camera Viewer</h1>
+
+  <div class="panel">
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+    <div class="small">Room: {{ room_id }}</div>
+    <div id="status">Idle</div>
+  </div>
+
+  <div class="row" style="margin-top: 20px;">
+    <div class="panel">
+      <video id="remoteVideo" autoplay playsinline controls muted></video>
+    </div>
+  </div>
+
+  <script>
+    const JANUS_WS_URL = "{{ janus_ws_url }}";
+    const ROOM_ID = {{ room_id }};
+    const DISPLAY_NAME = "{{ display_name }}";
+
+    let janus = null;
+    let controlHandle = null;
+    let subscriberHandle = null;
+
+    let currentFeedId = null;
+    let currentFeedMid = null;
+
+    const statusEl = document.getElementById("status");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const remoteVideo = document.getElementById("remoteVideo");
+
+    function log(msg, obj = null) {
+      console.log(msg, obj || "");
+      if (obj) {
+        statusEl.textContent = `${msg}\n${JSON.stringify(obj, null, 2)}`;
+      } else {
+        statusEl.textContent = msg;
+      }
+    }
+
+    function findVideoMid(streams) {
+      if (!Array.isArray(streams)) {
+        return null;
+      }
+      for (const s of streams) {
+        if (s.type === "video") {
+          return s.mid;
+        }
+      }
+      return null;
+    }
+
+    async function attachSubscriber(feedId, videoMid) {
+      return new Promise((resolve, reject) => {
+        janus.attach({
+          plugin: "janus.plugin.videoroom",
+
+          success: function(pluginHandle) {
+            subscriberHandle = pluginHandle;
+            log(`Subscriber handle attached: ${subscriberHandle.getId()}`);
+
+            const body = {
+              request: "join",
+              ptype: "subscriber",
+              room: ROOM_ID,
+              streams: [
+                {
+                  feed: feedId,
+                  mid: videoMid
+                }
+              ]
+            };
+
+            subscriberHandle.send({ message: body });
+            resolve();
+          },
+
+          error: function(error) {
+            reject(error);
+          },
+
+          onmessage: function(msg, jsep) {
+            console.log("Subscriber onmessage", msg, jsep);
+
+            const event = msg["videoroom"];
+            if (msg["error"]) {
+              log("Subscriber error", msg);
+              return;
+            }
+
+            if (jsep) {
+              subscriberHandle.createAnswer({
+                jsep: jsep,
+                tracks: [
+                  { type: "data" }
+                ],
+                media: {
+                  audioSend: false,
+                  videoSend: false,
+                  audioRecv: false,
+                  videoRecv: true
+                },
+                success: function(jsepAnswer) {
+                  const body = { request: "start", room: ROOM_ID };
+                  subscriberHandle.send({
+                    message: body,
+                    jsep: jsepAnswer
+                  });
+                },
+                error: function(error) {
+                  log("WebRTC createAnswer error", error);
+                }
+              });
+            }
+
+            if (event) {
+              log(`Subscriber event: ${event}`, msg);
+            }
+          },
+
+          webrtcState: function(on) {
+            log("Subscriber WebRTC PeerConnection is " + (on ? "up" : "down"));
+          },
+
+          onremotetrack: function(track, mid, on) {
+            console.log("Remote track:", track, mid, on);
+            if (!on) {
+              return;
+            }
+            if (track.kind !== "video") {
+              return;
+            }
+
+            const stream = new MediaStream([track]);
+            Janus.attachMediaStream(remoteVideo, stream);
+            log("Remote video attached");
+          },
+
+          oncleanup: function() {
+            log("Subscriber cleanup");
+          }
+        });
+      });
+    }
+
+    async function attachControlHandle() {
+      return new Promise((resolve, reject) => {
+        janus.attach({
+          plugin: "janus.plugin.videoroom",
+
+          success: function(pluginHandle) {
+            controlHandle = pluginHandle;
+            log(`Control handle attached: ${controlHandle.getId()}`);
+
+            const register = {
+              request: "join",
+              ptype: "publisher",
+              room: ROOM_ID,
+              display: DISPLAY_NAME
+            };
+
+            controlHandle.send({ message: register });
+            resolve();
+          },
+
+          error: function(error) {
+            reject(error);
+          },
+
+          onmessage: async function(msg, jsep) {
+            console.log("Control onmessage", msg, jsep);
+
+            if (msg["error"]) {
+              log("Control error", msg);
+              return;
+            }
+
+            const event = msg["videoroom"];
+
+            if (event === "joined") {
+              log("Joined room", msg);
+
+              const publishers = msg["publishers"] || [];
+              if (publishers.length === 0) {
+                log("Joined room, but no publishers found yet");
+                return;
+              }
+
+              const pub = publishers[0];
+              currentFeedId = pub.id;
+              currentFeedMid = findVideoMid(pub.streams);
+
+              if (!currentFeedMid) {
+                log("Publisher found, but no video mid in streams", pub);
+                return;
+              }
+
+              await attachSubscriber(currentFeedId, currentFeedMid);
+            } else if (event === "event") {
+              const publishers = msg["publishers"] || [];
+              if (publishers.length > 0 && !subscriberHandle) {
+                const pub = publishers[0];
+                currentFeedId = pub.id;
+                currentFeedMid = findVideoMid(pub.streams);
+
+                if (!currentFeedMid) {
+                  log("New publisher found, but no video mid", pub);
+                  return;
+                }
+
+                await attachSubscriber(currentFeedId, currentFeedMid);
+              }
+            }
+          },
+
+          webrtcState: function(on) {
+            log("Control WebRTC state: " + (on ? "up" : "down"));
+          },
+
+          oncleanup: function() {
+            log("Control cleanup");
+          }
+        });
+      });
+    }
+
+    async function startViewer() {
+      Janus.init({
+        debug: "all",
+        callback: function() {
+          if (!Janus.isWebrtcSupported()) {
+            log("WebRTC is not supported in this browser");
+            return;
+          }
+
+          janus = new Janus({
+            server: JANUS_WS_URL,
+
+            success: async function() {
+              log("Connected to Janus");
+              try {
+                await attachControlHandle();
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+              } catch (err) {
+                log("Attach failed", err);
+              }
+            },
+
+            error: function(error) {
+              log("Janus error", error);
+            },
+
+            destroyed: function() {
+              log("Janus session destroyed");
+              startBtn.disabled = false;
+              stopBtn.disabled = true;
+            }
+          });
+        }
+      });
+    }
+
+    function stopViewer() {
+      try {
+        if (subscriberHandle) {
+          subscriberHandle.detach();
+          subscriberHandle = null;
+        }
+        if (controlHandle) {
+          controlHandle.detach();
+          controlHandle = null;
+        }
+        if (janus) {
+          janus.destroy();
+          janus = null;
+        }
+        remoteVideo.srcObject = null;
+      } catch (e) {
+        console.error(e);
+      }
+
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      log("Stopped");
+    }
+
+    startBtn.addEventListener("click", startViewer);
+    stopBtn.addEventListener("click", stopViewer);
+  </script>
+</body>
+</html>

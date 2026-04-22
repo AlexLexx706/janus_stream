@@ -1,0 +1,1 @@
+gst-launch-1.0 -v   v4l2src device=/dev/video0 !   videoconvert ! videoscale !   video/x-raw,width=1280,height=720,framerate=30/1 !   vp8enc deadline=1 keyframe-max-dist=30 !   rtpvp8pay pt=96 !   udpsink host=localhost port=5004

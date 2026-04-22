@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Janus stream via Flask</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body {
+      font-family: sans-serif;
+      margin: 24px;
+      background: #111;
+      color: #eee;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+    video {
+      width: 100%;
+      max-width: 900px;
+      background: black;
+      border-radius: 12px;
+    }
+    button {
+      padding: 10px 16px;
+      margin-right: 8px;
+      margin-bottom: 12px;
+      cursor: pointer;
+    }
+    #status {
+      margin: 12px 0;
+      color: #9fd3ff;
+    }
+    #error {
+      margin: 12px 0;
+      color: #ff8f8f;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Трансляция с Janus</h1>
+    <p>Flask отдаёт страницу, Janus отдаёт видео.</p>
+
+    <div>
+      <button id="startBtn">Подключиться</button>
+      <button id="stopBtn">Остановить</button>
+    </div>
+
+    <div id="status">Статус: не подключено</div>
+    <div id="error"></div>
+
+    <video id="remoteVideo" autoplay playsinline controls muted></video>
+  </div>
+  <script src="{{ url_for('static', filename='adapter.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='janus.js') }}"></script>
+  <script>
+    const JANUS_URL = "{{ janus_url }}";
+    const STREAM_ID = {{ stream_id }};
+
+    let janus = null;
+    let streaming = null;
+    let remoteStream = null;
+
+    const statusEl = document.getElementById("status");
+    const errorEl = document.getElementById("error");
+    const videoEl = document.getElementById("remoteVideo");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+
+    function setStatus(text) {
+      statusEl.textContent = "Статус: " + text;
+    }
+
+    function setError(text) {
+      errorEl.textContent = text || "";
+      if(text) console.error(text);
+    }
+
+    function stopAll() {
+      try {
+        if (streaming) {
+          streaming.hangup();
+          streaming.detach();
+          streaming = null;
+        }
+      } catch (e) {
+        console.warn(e);
+      }
+
+      try {
+        if (janus) {
+          janus.destroy();
+          janus = null;
+        }
+      } catch (e) {
+        console.warn(e);
+      }
+
+      if (videoEl.srcObject) {
+        videoEl.srcObject = null;
+      }
+      remoteStream = null;
+      setStatus("остановлено");
+    }
+
+    async function start() {
+      setError("");
+      setStatus("инициализация Janus...");
+
+      Janus.init({
+        debug: "all",
+        callback: function() {
+          janus = new Janus({
+            server: JANUS_URL,
+            success: function() {
+              setStatus("сессия создана, подключаем plugin...");
+
+              janus.attach({
+                plugin: "janus.plugin.streaming",
+
+                success: function(pluginHandle) {
+                  streaming = pluginHandle;
+                  setStatus("plugin подключён, запрашиваем поток...");
+
+                  streaming.send({
+                    message: {
+                      request: "watch",
+                      id: STREAM_ID
+                    }
+                  });
+                },
+
+                error: function(error) {
+                  setError("Ошибка attach:\n" + error);
+                  setStatus("ошибка");
+                },
+
+                iceState: function(state) {
+                  setStatus("ICE: " + state);
+                },
+
+                webrtcState: function(isUp) {
+                  setStatus("WebRTC: " + (isUp ? "up" : "down"));
+                },
+
+                onmessage: function(msg, jsep) {
+                  console.log("onmessage", msg);
+
+                  if (msg["error"]) {
+                    setError("Ошибка plugin:\n" + msg["error"]);
+                    return;
+                  }
+
+                  if (jsep) {
+                    streaming.createAnswer({
+                      jsep: jsep,
+                      tracks: [
+                        { type: "data" }
+                      ],
+                      success: function(jsepAnswer) {
+                        streaming.send({
+                          message: { request: "start" },
+                          jsep: jsepAnswer
+                        });
+                        setStatus("ожидание видео...");
+                      },
+                      error: function(error) {
+                        setError("Ошибка createAnswer:\n" + error);
+                      }
+                    });
+                  }
+                },
+
+                onremotetrack: function(track, mid, on, metadata) {
+                  console.log("Remote track:", track.kind, "on =", on, "mid =", mid);
+
+                  if (!on || track.kind !== "video")
+                    return;
+
+                  if (!remoteStream) {
+                    remoteStream = new MediaStream();
+                    videoEl.srcObject = remoteStream;
+                  }
+
+                  remoteStream.addTrack(track);
+                  setStatus("видео подключено");
+                },
+
+                oncleanup: function() {
+                  setStatus("cleanup");
+                }
+              });
+            },
+
+            error: function(error) {
+              setError("Ошибка Janus:\n" + error);
+              setStatus("ошибка");
+            },
+
+            destroyed: function() {
+              setStatus("сессия уничтожена");
+            }
+          });
+        }
+      });
+    }
+
+    startBtn.addEventListener("click", start);
+    stopBtn.addEventListener("click", stopAll);
+  </script>
+</body>
+</html>
